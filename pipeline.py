@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timedelta
-from email.header import decode_header
+from email.header import decode_header, make_header
 from typing import Any, Optional, TypedDict
 
 from bs4 import BeautifulSoup
@@ -17,8 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from db import get_conn
-
-from email.header import decode_header, make_header
+from budget import get_bucket, seed_bucket_map, refresh_monthly_summary
 
 load_dotenv()
 
@@ -32,6 +31,8 @@ CATEGORIES = [
     "Entertainment",
     "Health",
     "Travel",
+    "Savings",
+    "Debt Payment",
     "Other",
 ]
 
@@ -148,6 +149,11 @@ class CategorizationResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
 
 
+class TransactionalResult(BaseModel):
+    is_transactional: bool = Field(description="True if the email is a bank transaction alert")
+    reason: str = Field(description="One-sentence reason for the classification")
+
+
 def build_categorizer_chain():
     model_name = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
     llm = ChatOllama(model=model_name, temperature=0)
@@ -166,6 +172,23 @@ def build_categorizer_chain():
     return prompt | structured
 
 
+def build_transactional_classifier():
+    model_name = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
+    llm = ChatOllama(model=model_name, temperature=0)
+    structured = llm.with_structured_output(TransactionalResult)
+    prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            "You are a classifier for Vietnamese bank emails. "
+            "Return is_transactional=true ONLY for bank transaction alert emails from VIB or MB bank "
+            "(debit/credit card spend, transfer confirmations). "
+            "Newsletters, promotions, OTPs, and account notifications are NOT transactional.",
+        ),
+        ("human", "Subject: {subject}\n\nBody (first 500 chars):\n{body}"),
+    ])
+    return prompt | structured
+
+
 def teach_merchant(
     conn: sqlite3.Connection,
     merchant_raw: str,
@@ -175,6 +198,7 @@ def teach_merchant(
 ) -> None:
     raw_key = merchant_raw.strip().upper()
     clean_name = merchant_clean or raw_key.title()
+    bucket = get_bucket(category)
     conn.execute(
         """
         INSERT INTO merchant_cache (merchant_raw, merchant_clean, location_hint, category, source)
@@ -191,10 +215,10 @@ def teach_merchant(
     conn.execute(
         """
         UPDATE transactions
-        SET category = ?, merchant_clean = ?, category_source = 'user'
+        SET category = ?, merchant_clean = ?, category_source = 'user', budget_bucket = ?
         WHERE UPPER(merchant_raw) = ?
         """,
-        (category, clean_name, raw_key),
+        (category, clean_name, bucket, raw_key),
     )
     conn.execute(
         "UPDATE pending_categorizations SET status = 'resolved' WHERE merchant_raw = ?",
@@ -221,12 +245,12 @@ def _decode_mime(value: Optional[str]) -> str:
                     out.append(chunk.decode("utf-8", errors="replace"))
                 else:
                     try:
-                        out.append(chunki.decode(enc, errors="replace"))
+                        out.append(chunk.decode(enc, errors="replace"))
                     except LookupError:
                         out.append(chunk.decode("latin-1", errors="replace"))
-        else:
-            out.append(chunk)
-    return "".join(out)
+            else:
+                out.append(chunk)
+        return "".join(out)
 
 
 def _extract_body(msg: email.message.Message) -> str:
@@ -317,10 +341,52 @@ class PipelineState(TypedDict):
     conn: Any
     threshold: float
     raw_emails: list[dict[str, str]]
+    transactional_emails: list[dict[str, str]]
     parsed_txs: list[dict[str, Any]]
     inserted: int
     skipped_dupes: int
     queued_reviews: int
+    notified_count: int
+
+
+def node_classify_transactional(state: PipelineState) -> dict[str, Any]:
+    """Filter raw emails to those classified as bank transaction alerts."""
+    raw_emails = state["raw_emails"]
+    if not raw_emails:
+        return {"transactional_emails": []}
+
+    # Fast path: if subject/body strongly matches known bank patterns, skip LLM
+    transactional: list[dict[str, str]] = []
+    uncertain: list[dict[str, str]] = []
+
+    for item in raw_emails:
+        subject = item.get("subject", "")
+        body = item.get("body", "")
+        # Heuristic: known bank transaction keywords → classify without LLM
+        if any(kw in subject or kw in body for kw in [
+            "VIB Cash Back", "Ngân hàng Quốc Tế (VIB)",
+            "Ngân hàng TMCP Quân đội (MB)", "giao dịch", "Giá trị:"
+        ]):
+            transactional.append(item)
+        else:
+            uncertain.append(item)
+
+    if uncertain:
+        try:
+            classifier = build_transactional_classifier()
+            for item in uncertain:
+                body_preview = item.get("body", "")[:500]
+                result: TransactionalResult = classifier.invoke({
+                    "subject": item.get("subject", ""),
+                    "body": body_preview,
+                })
+                if result.is_transactional:
+                    transactional.append(item)
+        except Exception as exc:
+            print(f"[warn] transactional classifier failed: {exc} — including uncertain emails")
+            transactional.extend(uncertain)
+
+    return {"transactional_emails": transactional}
 
 
 def node_parse_and_dedup(state: PipelineState) -> dict[str, Any]:
@@ -328,7 +394,7 @@ def node_parse_and_dedup(state: PipelineState) -> dict[str, Any]:
     parsed_txs: list[dict[str, Any]] = []
     skipped = 0
 
-    for item in state["raw_emails"]:
+    for item in state["transactional_emails"]:
         tx = parse_transaction_email(item.get("subject", ""), item.get("body", ""))
         if not tx:
             continue
@@ -365,6 +431,7 @@ def node_categorize_and_store(state: PipelineState) -> dict[str, Any]:
             location_hint = cached["location_hint"]
             category = cached["category"]
             category_source = f"cache_{cached['source']}"
+            budget_bucket = get_bucket(category)
         else:
             if chain is None:
                 chain = build_categorizer_chain()
@@ -385,6 +452,7 @@ def node_categorize_and_store(state: PipelineState) -> dict[str, Any]:
             if needs_review:
                 category = "Needs Review"
                 category_source = "pending"
+                budget_bucket = "Pending"
                 queued += 1
                 conn.execute(
                     """
@@ -406,6 +474,7 @@ def node_categorize_and_store(state: PipelineState) -> dict[str, Any]:
             else:
                 category = pred.category
                 category_source = "llm"
+                budget_bucket = get_bucket(category)
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO merchant_cache
@@ -420,9 +489,9 @@ def node_categorize_and_store(state: PipelineState) -> dict[str, Any]:
             INSERT INTO transactions (
                 dedup_key, bank, card_last4, occurred_at, amount, is_refund,
                 currency, remaining_limit, merchant_raw, merchant_clean,
-                location_hint, category, category_source
+                location_hint, category, category_source, budget_bucket
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tx["dedup_key"],
@@ -438,21 +507,79 @@ def node_categorize_and_store(state: PipelineState) -> dict[str, Any]:
                 location_hint,
                 category,
                 category_source,
+                budget_bucket,
             ),
         )
         inserted += 1
 
     conn.commit()
+
+    # Refresh monthly summary after inserts
+    if inserted > 0:
+        refresh_monthly_summary(conn)
+
     return {"inserted": inserted, "queued_reviews": queued}
+
+
+def node_notify_telegram(state: PipelineState) -> dict[str, Any]:
+    """
+    Fire-and-forget Telegram notification for newly queued pending rows.
+    Imports only notify_pending() — does NOT start the Application or event loop.
+    Safe to call from the pipeline process.
+    """
+    if state["queued_reviews"] == 0:
+        return {"notified_count": 0}
+
+    conn: sqlite3.Connection = state["conn"]
+    pending_rows = conn.execute(
+        """
+        SELECT p.id, p.tx_dedup_key, p.bank, p.amount, p.currency, p.occurred_at,
+               p.merchant_raw, p.suggested_cat, p.confidence
+        FROM pending_categorizations p
+        LEFT JOIN telegram_sent ts ON ts.pending_id = p.id
+        WHERE p.status = 'pending'
+          AND ts.pending_id IS NULL
+        ORDER BY p.id DESC
+        """
+    ).fetchall()
+
+    if not pending_rows:
+        return {"notified_count": 0}
+
+    rows_as_dicts = [dict(row) for row in pending_rows]
+
+    try:
+        # Import only the fire-and-forget function; never import Application here
+        from telegram_bot import notify_pending
+        import asyncio
+        asyncio.run(notify_pending(rows_as_dicts, conn))
+        # Count rows actually recorded in telegram_sent after the call
+        sent = conn.execute(
+            "SELECT COUNT(*) FROM telegram_sent WHERE pending_id IN ({})".format(
+                ",".join("?" * len(rows_as_dicts))
+            ),
+            [r["id"] for r in rows_as_dicts],
+        ).fetchone()[0]
+        return {"notified_count": sent}
+    except ImportError:
+        print("[warn] telegram_bot.py not found — skipping Telegram notification")
+        return {"notified_count": 0}
+    except Exception as exc:
+        print(f"[warn] Telegram notification failed: {exc}")
+        return {"notified_count": 0}
 
 
 def build_graph():
     graph = StateGraph(PipelineState)
+    graph.add_node("classify_transactional", node_classify_transactional)
     graph.add_node("parse_and_dedup", node_parse_and_dedup)
     graph.add_node("categorize_and_store", node_categorize_and_store)
-    graph.add_edge(START, "parse_and_dedup")
+    graph.add_node("notify_telegram", node_notify_telegram)
+    graph.add_edge(START, "classify_transactional")
+    graph.add_edge("classify_transactional", "parse_and_dedup")
     graph.add_edge("parse_and_dedup", "categorize_and_store")
-    graph.add_edge("categorize_and_store", END)
+    graph.add_edge("categorize_and_store", "notify_telegram")
+    graph.add_edge("notify_telegram", END)
     return graph.compile()
 
 
@@ -490,22 +617,29 @@ def main() -> None:
 
     conn = get_conn()
     try:
+        seed_bucket_map(conn)
         raw_emails = SAMPLE_EMAILS if args.dry_run_samples else fetch_imap_emails(conn, args.lookback_days)
         threshold = float(os.getenv("CONFIDENCE_THRESHOLD", "0.75"))
 
-        app = build_graph()
-        result = app.invoke({
+        pipeline = build_graph()
+        result = pipeline.invoke({
             "conn": conn,
             "threshold": threshold,
             "raw_emails": raw_emails,
+            "transactional_emails": [],
             "parsed_txs": [],
             "inserted": 0,
             "skipped_dupes": 0,
             "queued_reviews": 0,
+            "notified_count": 0,
         })
         print(
-            f"Done. fetched={len(raw_emails)} inserted={result['inserted']} "
-            f"skipped_dupes={result['skipped_dupes']} queued_reviews={result['queued_reviews']}"
+            f"Done. fetched={len(raw_emails)} "
+            f"transactional={len(result['transactional_emails'])} "
+            f"inserted={result['inserted']} "
+            f"skipped_dupes={result['skipped_dupes']} "
+            f"queued_reviews={result['queued_reviews']} "
+            f"notified={result['notified_count']}"
         )
     finally:
         conn.close()

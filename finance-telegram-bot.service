@@ -1,0 +1,19 @@
+[Unit]
+Description=Finance Agent — Telegram Bot (HITL category confirmation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hermione
+WorkingDirectory=/home/hermione/finance-agent
+EnvironmentFile=/home/hermione/finance-agent/.env
+ExecStart=/home/hermione/finance-agent/.venv/bin/python telegram_bot.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=finance-telegram-bot
+
+[Install]
+WantedBy=multi-user.target

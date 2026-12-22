@@ -1,9 +1,17 @@
-import sqlite3, os
+import sqlite3
+import os
+
 
 def get_conn(db_path: str = None) -> sqlite3.Connection:
     path = db_path or os.getenv("DB_PATH", "./data/finance.db")
+    os.makedirs(os.path.dirname(path) if os.path.dirname(path) else ".", exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+
+    # WAL mode for safe concurrent access (pipeline + telegram bot + dashboard)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS transactions (
             dedup_key       TEXT PRIMARY KEY,
@@ -19,6 +27,7 @@ def get_conn(db_path: str = None) -> sqlite3.Connection:
             location_hint   TEXT,
             category        TEXT NOT NULL DEFAULT 'Needs Review',
             category_source TEXT NOT NULL DEFAULT 'pending',
+            budget_bucket   TEXT NOT NULL DEFAULT 'Pending',
             created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -48,6 +57,33 @@ def get_conn(db_path: str = None) -> sqlite3.Connection:
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS budget_bucket_map (
+            sub_category  TEXT PRIMARY KEY,
+            budget_bucket TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS monthly_summary (
+            month         TEXT NOT NULL,
+            budget_bucket TEXT NOT NULL,
+            currency      TEXT NOT NULL DEFAULT 'VND',
+            total_amount  REAL NOT NULL DEFAULT 0,
+            tx_count      INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (month, budget_bucket, currency)
+        );
+
+        CREATE TABLE IF NOT EXISTS telegram_sent (
+            pending_id  INTEGER PRIMARY KEY,
+            sent_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            message_id  INTEGER
+        );
     """)
+
+    # Idempotent column migration for existing DBs that predate budget_bucket
+    try:
+        conn.execute("ALTER TABLE transactions ADD COLUMN budget_bucket TEXT NOT NULL DEFAULT 'Pending'")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+
     conn.commit()
     return conn
