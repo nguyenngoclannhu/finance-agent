@@ -281,8 +281,12 @@ async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def startup_notify(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Runs once at bot startup. Sends confirmation messages for ALL pending rows
-    that have not yet been sent, regardless of age. This catches any backlog
-    that accumulated while the bot was down.
+    that have not yet been sent, regardless of age.
+
+    Uses transactions.budget_bucket = 'Pending' as the source of truth rather
+    than pending_categorizations alone — this catches transactions that were
+    marked Pending in the transactions table but whose pending_categorizations
+    row is missing, was cleaned up, or predates the current schema.
     """
     from db import get_conn
 
@@ -292,6 +296,24 @@ async def startup_notify(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     conn = get_conn()
     try:
+        # Ensure every transaction with budget_bucket='Pending' has a matching
+        # pending_categorizations row. Backfill any that are missing.
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO pending_categorizations
+                (tx_dedup_key, bank, amount, currency, occurred_at, merchant_raw)
+            SELECT t.dedup_key, t.bank, t.amount, t.currency, t.occurred_at, t.merchant_raw
+            FROM transactions t
+            WHERE t.budget_bucket = 'Pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM pending_categorizations p
+                WHERE p.tx_dedup_key = t.dedup_key
+              )
+            """
+        )
+        conn.commit()
+
+        # Now send all pending rows not yet in telegram_sent
         rows = conn.execute(
             """
             SELECT p.id, p.tx_dedup_key, p.bank, p.amount, p.currency,
