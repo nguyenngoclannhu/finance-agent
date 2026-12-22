@@ -50,7 +50,8 @@ def get_conn(db_path: str = None) -> sqlite3.Connection:
             merchant_raw  TEXT NOT NULL,
             suggested_cat TEXT,
             confidence    REAL,
-            status        TEXT NOT NULL DEFAULT 'pending'
+            status        TEXT NOT NULL DEFAULT 'pending',
+            created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS sync_state (
@@ -75,15 +76,21 @@ def get_conn(db_path: str = None) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS telegram_sent (
             pending_id  INTEGER PRIMARY KEY,
             sent_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            message_id  INTEGER
+            message_id  INTEGER,
+            chat_id     TEXT
         );
     """)
 
-    # Idempotent column migration for existing DBs that predate budget_bucket
-    try:
-        conn.execute("ALTER TABLE transactions ADD COLUMN budget_bucket TEXT NOT NULL DEFAULT 'Pending'")
-    except sqlite3.OperationalError:
-        pass  # column already exists
+    # Idempotent column migrations for existing DBs
+    for sql in [
+        "ALTER TABLE transactions ADD COLUMN budget_bucket TEXT NOT NULL DEFAULT 'Pending'",
+        "ALTER TABLE pending_categorizations ADD COLUMN created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
+        "ALTER TABLE telegram_sent ADD COLUMN chat_id TEXT",
+    ]:
+        try:
+            conn.execute(sql)
+        except sqlite3.OperationalError:
+            pass  # column already exists
 
     conn.commit()
     return conn

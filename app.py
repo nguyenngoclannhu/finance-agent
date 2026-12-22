@@ -114,8 +114,54 @@ def _confirm_bucket(conn, pending_id: int, dedup_key: str, bucket: str):
     )
     conn.commit()
     refresh_monthly_summary(conn)
+
+    # Edit the Telegram message to remove inline buttons so it doesn't look active
+    _remove_telegram_buttons(conn, pending_id, bucket)
+
     st.cache_data.clear()
     st.rerun()
+
+
+def _remove_telegram_buttons(conn, pending_id: int, bucket: str):
+    """Best-effort: edit the Telegram message to show confirmed status and remove buttons."""
+    import asyncio
+
+    token = os.getenv("TELEGRAM_TOKEN")
+    if not token:
+        return
+
+    sent = conn.execute(
+        "SELECT message_id, chat_id FROM telegram_sent WHERE pending_id = ?",
+        (pending_id,),
+    ).fetchone()
+    if not sent or not sent["message_id"]:
+        return
+
+    merchant_row = conn.execute(
+        "SELECT merchant_raw FROM pending_categorizations WHERE id = ?",
+        (pending_id,),
+    ).fetchone()
+    merchant = merchant_row["merchant_raw"] if merchant_row else "Transaction"
+
+    async def _edit():
+        from telegram import Bot
+        from telegram.error import TelegramError
+        try:
+            bot = Bot(token=token)
+            await bot.edit_message_text(
+                chat_id=sent["chat_id"],
+                message_id=sent["message_id"],
+                text=f"✅ _{merchant}_ confirmed as *{bucket}* (via dashboard)",
+                parse_mode="Markdown",
+            )
+        except TelegramError:
+            pass  # message may already be edited or too old — non-fatal
+
+    try:
+        asyncio.run(_edit())
+    except RuntimeError:
+        # asyncio.run() can't be called if there's already a running loop (rare in Streamlit)
+        pass
 
 
 # ════════════════════════════════════════════════════════════════════════════════

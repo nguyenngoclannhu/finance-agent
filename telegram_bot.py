@@ -83,8 +83,8 @@ async def notify_pending(pending_rows: list[dict], conn: sqlite3.Connection) -> 
                 reply_markup=_make_keyboard(pending_id),
             )
             conn.execute(
-                "INSERT OR IGNORE INTO telegram_sent (pending_id, message_id) VALUES (?, ?)",
-                (pending_id, msg.message_id),
+                "INSERT OR IGNORE INTO telegram_sent (pending_id, message_id, chat_id) VALUES (?, ?, ?)",
+                (pending_id, msg.message_id, str(chat_id)),
             )
             conn.commit()
             sent_count += 1
@@ -125,14 +125,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     conn = get_conn()
     try:
-        # Look up the dedup_key for this pending row
+        # Look up the pending row — check status explicitly
         row = conn.execute(
-            "SELECT tx_dedup_key, merchant_raw FROM pending_categorizations WHERE id = ?",
+            "SELECT tx_dedup_key, merchant_raw, status FROM pending_categorizations WHERE id = ?",
             (pending_id,),
         ).fetchone()
 
         if not row:
-            await query.edit_message_text("⚠️ Transaction not found — may have been already resolved.")
+            await query.edit_message_text("⚠️ Transaction not found.")
+            return
+
+        if row["status"] == "resolved":
+            # Already confirmed (via Streamlit or a prior tap) — just remove the buttons
+            await query.edit_message_text(
+                f"✅ _{row['merchant_raw']}_ was already confirmed.",
+                parse_mode="Markdown",
+            )
             return
 
         # Update the transaction's budget_bucket
@@ -147,12 +155,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         conn.commit()
 
-        # Refresh monthly summary (using IMMEDIATE to avoid write conflicts with pipeline)
         refresh_monthly_summary(conn)
 
-        merchant = row["merchant_raw"]
         await query.edit_message_text(
-            f"✅ Saved *{merchant}* as *{bucket}*",
+            f"✅ Saved *{row['merchant_raw']}* as *{bucket}*",
             parse_mode="Markdown",
         )
         logger.info("Confirmed pending_id=%d → bucket=%s", pending_id, bucket)
@@ -167,8 +173,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def poll_pending(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     JobQueue job run every 5 minutes.
-    Sends notifications for pending rows not yet seen by notify_pending().
-    Prevents double-sends via telegram_sent table.
+    Sends notifications ONLY for rows created in the last 25 hours that have
+    not yet been sent. This prevents the bot from re-notifying old unresolved
+    rows on every tick — those are visible in /status and confirmable via Streamlit.
     """
     from db import get_conn
 
@@ -186,6 +193,7 @@ async def poll_pending(context: ContextTypes.DEFAULT_TYPE) -> None:
             LEFT JOIN telegram_sent ts ON ts.pending_id = p.id
             WHERE p.status = 'pending'
               AND ts.pending_id IS NULL
+              AND p.created_at >= datetime('now', '-25 hours')
             ORDER BY p.id ASC
             """
         ).fetchall()
