@@ -200,24 +200,41 @@ async def poll_pending(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/status — pending count + last pipeline run timestamp."""
+    """/status — pending list with IDs + last pipeline run timestamp."""
     from db import get_conn
 
     conn = get_conn()
     try:
-        pending_count = conn.execute(
-            "SELECT COUNT(*) AS n FROM pending_categorizations WHERE status = 'pending'"
-        ).fetchone()["n"]
+        pending_rows = conn.execute(
+            """
+            SELECT id, merchant_raw, amount, currency, occurred_at, suggested_cat, confidence
+            FROM pending_categorizations
+            WHERE status = 'pending'
+            ORDER BY id ASC
+            """
+        ).fetchall()
 
         last_run_row = conn.execute(
             "SELECT value FROM sync_state WHERE key = 'last_since_date'"
         ).fetchone()
         last_run = last_run_row["value"] if last_run_row else "never"
 
+        if not pending_rows:
+            body = "✅ No pending confirmations."
+        else:
+            lines = []
+            for row in pending_rows:
+                amt = f"{float(row['amount']):,.0f} {row['currency']}"
+                date = row["occurred_at"][:10]
+                suggestion = f" → _{row['suggested_cat']}_" if row["suggested_cat"] else ""
+                lines.append(f"• `#{row['id']}` {row['merchant_raw']} {amt} ({date}){suggestion}")
+            body = "\n".join(lines)
+
         await update.message.reply_text(
             f"📊 *Finance Agent Status*\n\n"
-            f"⏳ Pending confirmations: {pending_count}\n"
-            f"🔄 Last pipeline sync date: {last_run}",
+            f"⏳ Pending ({len(pending_rows)}):\n{body}\n\n"
+            f"🔄 Last pipeline sync: {last_run}\n\n"
+            f"_Use /skip <id> to dismiss a row without categorising it._",
             parse_mode="Markdown",
         )
     finally:
