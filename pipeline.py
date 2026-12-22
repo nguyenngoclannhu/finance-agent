@@ -283,15 +283,20 @@ def _extract_body(msg: email.message.Message) -> str:
     return BeautifulSoup(html, "html.parser").get_text("\n")
 
 
-def fetch_imap_emails(conn: sqlite3.Connection, lookback_days: int = 7) -> list[dict[str, str]]:
+def fetch_imap_emails(
+    conn: sqlite3.Connection,
+    lookback_days: int = 7,
+    force_lookback: bool = False,
+) -> list[dict[str, str]]:
     host = os.getenv("IMAP_HOST", "imap.gmail.com")
     user = os.getenv("IMAP_USER")
     password = os.getenv("IMAP_PASSWORD")
     if not (user and password):
         raise RuntimeError("Set IMAP_USER and IMAP_PASSWORD in .env (or pass --dry-run-samples).")
 
+    # --lookback-days explicitly passed (force_lookback=True) → ignore stored sync state
     row = conn.execute("SELECT value FROM sync_state WHERE key = 'last_since_date'").fetchone()
-    if row:
+    if row and not force_lookback:
         since_str = row["value"]
     else:
         since_str = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
@@ -301,11 +306,29 @@ def fetch_imap_emails(conn: sqlite3.Connection, lookback_days: int = 7) -> list[
     try:
         mail.login(user, password)
         mail.select("INBOX")
+
+        # Fetch UIDs for the date window first (no body download yet)
         status, data = mail.search(None, "SINCE", since_str)
         if status != "OK":
             return messages
+
         uids = data[0].split()
         for uid in uids:
+            # Cheap header fetch to skip obvious non-bank emails before pulling full body
+            res, hdr_data = mail.fetch(uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
+            if res != "OK":
+                continue
+            raw_hdr = hdr_data[0][1]
+            hdr_msg = email.message_from_bytes(raw_hdr)
+            subject_peek = _decode_mime(hdr_msg.get("Subject", ""))
+            sender_peek = hdr_msg.get("From", "")
+
+            # Skip full-body fetch if neither subject nor sender hints at VIB/MB
+            combined = (subject_peek + sender_peek).upper()
+            if not any(kw in combined for kw in ["VIB", "MB", "VIETINBANK", "MILITARYBANK"]):
+                continue
+
+            # Full body only for emails that passed the header filter
             res, msg_data = mail.fetch(uid, "(RFC822)")
             if res != "OK":
                 continue
@@ -341,7 +364,6 @@ class PipelineState(TypedDict):
     conn: Any
     threshold: float
     raw_emails: list[dict[str, str]]
-    transactional_emails: list[dict[str, str]]
     parsed_txs: list[dict[str, Any]]
     inserted: int
     skipped_dupes: int
@@ -394,7 +416,7 @@ def node_parse_and_dedup(state: PipelineState) -> dict[str, Any]:
     parsed_txs: list[dict[str, Any]] = []
     skipped = 0
 
-    for item in state["transactional_emails"]:
+    for item in state["raw_emails"]:
         tx = parse_transaction_email(item.get("subject", ""), item.get("body", ""))
         if not tx:
             continue
@@ -571,12 +593,10 @@ def node_notify_telegram(state: PipelineState) -> dict[str, Any]:
 
 def build_graph():
     graph = StateGraph(PipelineState)
-    graph.add_node("classify_transactional", node_classify_transactional)
     graph.add_node("parse_and_dedup", node_parse_and_dedup)
     graph.add_node("categorize_and_store", node_categorize_and_store)
     graph.add_node("notify_telegram", node_notify_telegram)
-    graph.add_edge(START, "classify_transactional")
-    graph.add_edge("classify_transactional", "parse_and_dedup")
+    graph.add_edge(START, "parse_and_dedup")
     graph.add_edge("parse_and_dedup", "categorize_and_store")
     graph.add_edge("categorize_and_store", "notify_telegram")
     graph.add_edge("notify_telegram", END)
@@ -612,13 +632,21 @@ SAMPLE_EMAILS = [
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run finance email ingestion pipeline.")
     parser.add_argument("--dry-run-samples", action="store_true", help="Use built-in VIB & MB samples.")
-    parser.add_argument("--lookback-days", type=int, default=7)
+    parser.add_argument(
+        "--lookback-days", type=int, default=None,
+        help="Fetch emails from this many days ago, ignoring stored sync state.",
+    )
     args = parser.parse_args()
 
     conn = get_conn()
     try:
         seed_bucket_map(conn)
-        raw_emails = SAMPLE_EMAILS if args.dry_run_samples else fetch_imap_emails(conn, args.lookback_days)
+        if args.dry_run_samples:
+            raw_emails = SAMPLE_EMAILS
+        elif args.lookback_days is not None:
+            raw_emails = fetch_imap_emails(conn, args.lookback_days, force_lookback=True)
+        else:
+            raw_emails = fetch_imap_emails(conn)
         threshold = float(os.getenv("CONFIDENCE_THRESHOLD", "0.75"))
 
         pipeline = build_graph()
@@ -626,7 +654,6 @@ def main() -> None:
             "conn": conn,
             "threshold": threshold,
             "raw_emails": raw_emails,
-            "transactional_emails": [],
             "parsed_txs": [],
             "inserted": 0,
             "skipped_dupes": 0,
@@ -635,7 +662,6 @@ def main() -> None:
         })
         print(
             f"Done. fetched={len(raw_emails)} "
-            f"transactional={len(result['transactional_emails'])} "
             f"inserted={result['inserted']} "
             f"skipped_dupes={result['skipped_dupes']} "
             f"queued_reviews={result['queued_reviews']} "
