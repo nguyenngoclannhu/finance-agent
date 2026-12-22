@@ -278,6 +278,43 @@ async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         conn.close()
 
 
+async def startup_notify(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Runs once at bot startup. Sends confirmation messages for ALL pending rows
+    that have not yet been sent, regardless of age. This catches any backlog
+    that accumulated while the bot was down.
+    """
+    from db import get_conn
+
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not chat_id:
+        return
+
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT p.id, p.tx_dedup_key, p.bank, p.amount, p.currency,
+                   p.occurred_at, p.merchant_raw, p.suggested_cat, p.confidence
+            FROM pending_categorizations p
+            LEFT JOIN telegram_sent ts ON ts.pending_id = p.id
+            WHERE p.status = 'pending'
+              AND ts.pending_id IS NULL
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+
+        if not rows:
+            logger.info("startup_notify: no pending rows to send")
+            return
+
+        logger.info("startup_notify: sending %d pending row(s)", len(rows))
+        rows_as_dicts = [dict(row) for row in rows]
+        await notify_pending(rows_as_dicts, conn)
+    finally:
+        conn.close()
+
+
 def main() -> None:
     """Entry point for finance-telegram-bot.service. Starts long-polling Application."""
     token = os.getenv("TELEGRAM_TOKEN")
@@ -289,8 +326,11 @@ def main() -> None:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("skip", cmd_skip))
 
-    # Poll DB every 5 minutes for missed pending rows
-    app.job_queue.run_repeating(poll_pending, interval=300, first=30)
+    # On startup: send all unsent pending rows (full backlog, no age filter)
+    app.job_queue.run_once(startup_notify, when=3)
+
+    # Every 5 min: catch new pending rows from the most recent pipeline run
+    app.job_queue.run_repeating(poll_pending, interval=300, first=60)
 
     logger.info("Starting Telegram bot (long-polling)…")
     app.run_polling(drop_pending_updates=True)
