@@ -60,15 +60,15 @@ def load_data():
     pending_df = pd.read_sql_query(
         "SELECT * FROM pending_categorizations WHERE status = 'pending' ORDER BY id DESC", conn
     )
-    split = get_current_month_split(conn)
-    compliance = compute_compliance(split)
+    split, pending_amount = get_current_month_split(conn)
+    compliance = compute_compliance(split, pending_amount)
     monthly_df = get_monthly_buckets(conn, months=6)
     merchants_df = get_top_merchants(conn, limit=10)
     conn.close()
-    return tx_df, pending_df, split, compliance, monthly_df, merchants_df
+    return tx_df, pending_df, split, pending_amount, compliance, monthly_df, merchants_df
 
 
-tx_df, pending_df, split, compliance, monthly_df, merchants_df = load_data()
+tx_df, pending_df, split, pending_amount, compliance, monthly_df, merchants_df = load_data()
 
 if tx_df.empty and page == "📊 Overview":
     st.info("No transactions yet. Run `python pipeline.py --dry-run-samples` first.")
@@ -146,6 +146,11 @@ if page == "📊 Overview":
     # 50/30/20 donut chart
     with col_donut:
         st.subheader("50/30/20 Budget Split")
+        if pending_amount > 0:
+            st.caption(
+                f"⚠ {pending_amount:,.0f} VND unconfirmed spend excluded — "
+                f"confirm pending transactions in Telegram for a complete picture."
+            )
         if any(v > 0 for v in split.values()):
             donut_df = pd.DataFrame([
                 {"bucket": k, "amount": v} for k, v in split.items() if v > 0
@@ -169,6 +174,11 @@ if page == "📊 Overview":
     # Compliance meter
     with col_meter:
         st.subheader("Compliance Meter")
+        if pending_amount > 0:
+            st.caption(
+                f"⚠ Based on confirmed spend only. "
+                f"{pending_amount:,.0f} VND still pending — percentages will shift once confirmed."
+            )
         for bucket, target_pct in [("Needs", 0.50), ("Wants", 0.30), ("Savings-Debt", 0.20)]:
             comp = compliance.get(bucket, {})
             actual = comp.get("actual_pct", 0.0)

@@ -95,11 +95,18 @@ def get_monthly_buckets(conn: sqlite3.Connection, months: int = 6) -> pd.DataFra
     return df
 
 
-def get_current_month_split(conn: sqlite3.Connection) -> dict[str, float]:
+def get_current_month_split(conn: sqlite3.Connection) -> tuple[dict[str, float], float]:
     """
-    Return {'Needs': X, 'Wants': Y, 'Savings-Debt': Z} totals for current month (VND).
-    Missing buckets are returned as 0.0.
+    Return (split, pending_amount) for the current month (VND).
+
+    split = {'Needs': X, 'Wants': Y, 'Savings-Debt': Z} — confirmed transactions only.
+    pending_amount = total VND spend still awaiting bucket confirmation.
+
+    Pending transactions are excluded from the split so compliance percentages are
+    not silently distorted by unclassified spend. The caller should surface
+    pending_amount separately so the user knows the split is incomplete.
     """
+    # Confirmed transactions
     rows = conn.execute(
         """
         SELECT budget_bucket, SUM(amount) AS total
@@ -115,13 +122,30 @@ def get_current_month_split(conn: sqlite3.Connection) -> dict[str, float]:
     for row in rows:
         if row["budget_bucket"] in result:
             result[row["budget_bucket"]] = float(row["total"])
-    return result
+
+    # Unconfirmed spend — reported separately so the dashboard can flag it
+    pending_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(t.amount), 0) AS total
+        FROM transactions t
+        WHERE strftime('%Y-%m', t.occurred_at) = strftime('%Y-%m', 'now')
+          AND t.is_refund = 0
+          AND t.budget_bucket IN ('Pending', 'Needs Review')
+          AND t.currency = 'VND'
+        """
+    ).fetchone()
+    pending_amount = float(pending_row["total"]) if pending_row else 0.0
+
+    return result, pending_amount
 
 
-def compute_compliance(split: dict[str, float]) -> dict[str, dict]:
+def compute_compliance(split: dict[str, float], pending_amount: float = 0.0) -> dict[str, dict]:
     """
-    Given current month's spend per bucket, compute actual %, target %, and delta.
-    Returns a dict keyed by bucket name.
+    Given confirmed spend per bucket and unconfirmed pending amount, compute:
+    - actual % of confirmed-only total
+    - target %
+    - delta vs target
+    - whether the number is reliable (pending_amount == 0)
     """
     total = sum(split.values()) or 1.0
     return {
@@ -130,6 +154,7 @@ def compute_compliance(split: dict[str, float]) -> dict[str, dict]:
             "target_pct": TARGETS[bucket],
             "delta_pct": (split.get(bucket, 0.0) / total) - TARGETS[bucket],
             "amount": split.get(bucket, 0.0),
+            "pending_amount": pending_amount,  # same value on every bucket — caller decides how to show it
         }
         for bucket in TARGETS
     }
