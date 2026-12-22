@@ -30,6 +30,8 @@ BUCKET_COLORS = {
 st.set_page_config(page_title="Finance Dashboard", layout="wide", page_icon="💰")
 
 # ── Sidebar navigation ────────────────────────────────────────────────────────
+import datetime
+
 with st.sidebar:
     st.markdown("## 💰 Finance Dashboard")
     page = st.radio(
@@ -38,9 +40,20 @@ with st.sidebar:
         label_visibility="collapsed",
     )
     st.divider()
-    st.caption("**Month**")
-    import datetime
-    st.write(datetime.date.today().strftime("%B %Y"))
+
+    # Month selector — build last 12 months as options
+    today = datetime.date.today()
+    month_options = [
+        (today.replace(day=1) - datetime.timedelta(days=30 * i)).strftime("%Y-%m")
+        for i in range(12)
+    ]
+    selected_month = st.selectbox(
+        "Month",
+        month_options,
+        index=0,
+        format_func=lambda m: datetime.datetime.strptime(m, "%Y-%m").strftime("%B %Y"),
+    )
+
     st.caption("**Model**")
     model_name = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
     st.write(model_name)
@@ -51,24 +64,26 @@ with st.sidebar:
 
 # ── Load data ────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=120)
-def load_data():
+def load_data(month: str):
     conn = get_conn()
     seed_bucket_map(conn)
     tx_df = pd.read_sql_query(
-        "SELECT * FROM transactions ORDER BY occurred_at DESC", conn
+        "SELECT * FROM transactions WHERE strftime('%Y-%m', occurred_at) = ? ORDER BY occurred_at DESC",
+        conn,
+        params=(month,),
     )
     pending_df = pd.read_sql_query(
         "SELECT * FROM pending_categorizations WHERE status = 'pending' ORDER BY id DESC", conn
     )
-    split, pending_amount = get_current_month_split(conn)
+    split, pending_amount = get_current_month_split(conn, month)
     compliance = compute_compliance(split, pending_amount)
     monthly_df = get_monthly_buckets(conn, months=6)
-    merchants_df = get_top_merchants(conn, limit=10)
+    merchants_df = get_top_merchants(conn, limit=10, month=month)
     conn.close()
     return tx_df, pending_df, split, pending_amount, compliance, monthly_df, merchants_df
 
 
-tx_df, pending_df, split, pending_amount, compliance, monthly_df, merchants_df = load_data()
+tx_df, pending_df, split, pending_amount, compliance, monthly_df, merchants_df = load_data(selected_month)
 
 if tx_df.empty and page == "📊 Overview":
     st.info("No transactions yet. Run `python pipeline.py --dry-run-samples` first.")

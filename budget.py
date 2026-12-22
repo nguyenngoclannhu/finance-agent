@@ -95,28 +95,32 @@ def get_monthly_buckets(conn: sqlite3.Connection, months: int = 6) -> pd.DataFra
     return df
 
 
-def get_current_month_split(conn: sqlite3.Connection) -> tuple[dict[str, float], float]:
+def get_current_month_split(
+    conn: sqlite3.Connection,
+    month: Optional[str] = None,
+) -> tuple[dict[str, float], float]:
     """
-    Return (split, pending_amount) for the current month (VND).
+    Return (split, pending_amount) for the given month (YYYY-MM, defaults to current).
 
     split = {'Needs': X, 'Wants': Y, 'Savings-Debt': Z} — confirmed transactions only.
     pending_amount = total VND spend still awaiting bucket confirmation.
-
-    Pending transactions are excluded from the split so compliance percentages are
-    not silently distorted by unclassified spend. The caller should surface
-    pending_amount separately so the user knows the split is incomplete.
     """
-    # Confirmed transactions
+    if month is None:
+        import datetime
+        month = datetime.date.today().strftime("%Y-%m")
+
+    # Confirmed transactions — exclude refunds for Needs/Wants but keep all for Savings-Debt
     rows = conn.execute(
         """
         SELECT budget_bucket, SUM(amount) AS total
         FROM transactions
-        WHERE strftime('%Y-%m', occurred_at) = strftime('%Y-%m', 'now')
-          AND is_refund = 0
+        WHERE strftime('%Y-%m', occurred_at) = ?
           AND budget_bucket NOT IN ('Pending', 'Needs Review')
           AND currency = 'VND'
+          AND (is_refund = 0 OR budget_bucket = 'Savings-Debt')
         GROUP BY budget_bucket
-        """
+        """,
+        (month,),
     ).fetchall()
     result: dict[str, float] = {"Needs": 0.0, "Wants": 0.0, "Savings-Debt": 0.0}
     for row in rows:
@@ -128,11 +132,12 @@ def get_current_month_split(conn: sqlite3.Connection) -> tuple[dict[str, float],
         """
         SELECT COALESCE(SUM(t.amount), 0) AS total
         FROM transactions t
-        WHERE strftime('%Y-%m', t.occurred_at) = strftime('%Y-%m', 'now')
+        WHERE strftime('%Y-%m', t.occurred_at) = ?
           AND t.is_refund = 0
           AND t.budget_bucket IN ('Pending', 'Needs Review')
           AND t.currency = 'VND'
-        """
+        """,
+        (month,),
     ).fetchone()
     pending_amount = float(pending_row["total"]) if pending_row else 0.0
 
@@ -160,8 +165,15 @@ def compute_compliance(split: dict[str, float], pending_amount: float = 0.0) -> 
     }
 
 
-def get_top_merchants(conn: sqlite3.Connection, limit: int = 10) -> pd.DataFrame:
-    """Return top N merchants by total VND spend this month."""
+def get_top_merchants(
+    conn: sqlite3.Connection,
+    limit: int = 10,
+    month: Optional[str] = None,
+) -> pd.DataFrame:
+    """Return top N merchants by total VND spend for the given month (defaults to current)."""
+    if month is None:
+        import datetime
+        month = datetime.date.today().strftime("%Y-%m")
     df = pd.read_sql_query(
         """
         SELECT
@@ -170,7 +182,7 @@ def get_top_merchants(conn: sqlite3.Connection, limit: int = 10) -> pd.DataFrame
             SUM(amount)  AS total_amount,
             COUNT(*)     AS tx_count
         FROM transactions
-        WHERE strftime('%Y-%m', occurred_at) = strftime('%Y-%m', 'now')
+        WHERE strftime('%Y-%m', occurred_at) = :month
           AND is_refund = 0
           AND currency = 'VND'
         GROUP BY COALESCE(merchant_clean, merchant_raw)
@@ -178,7 +190,7 @@ def get_top_merchants(conn: sqlite3.Connection, limit: int = 10) -> pd.DataFrame
         LIMIT :limit
         """,
         conn,
-        params={"limit": limit},
+        params={"month": month, "limit": limit},
     )
     return df
 
