@@ -69,7 +69,7 @@ CATEGORIES = [
 #   occurred_at   str   ISO-8601, e.g. "2026-12-22T19:42:19"
 #   merchant_raw  str   raw POS name or beneficiary name
 
-# ── VIB (Ngân hàng Quốc Tế) ─────────────────────────────────────────────────
+# ── VIB (Ngân hàng Quốc Tế) — card spend alerts ─────────────────────────────
 # Sender: notify@vib.com.vn
 # Subject contains "VIB Cash Back" / body contains "Ngân hàng Quốc Tế (VIB)"
 # Format: plain-text; fields separated by newlines.
@@ -99,6 +99,73 @@ def _parse_vib_email(body: str) -> Optional[dict[str, Any]]:
         "remaining_limit": None,
         "occurred_at": dt.isoformat(),
         "merchant_raw": merch.group(1).strip(),
+    }
+
+
+# ── VIB eBanking — transfer confirmations ────────────────────────────────────
+# Sender: info@myvib.vib.com.vn
+# Subject: "Chuyển tiền nhanh đến tài khoản ngân hàng nội địa thành công"
+#          (or similar "Chuyển tiền" variants)
+# Format: HTML-only table; BeautifulSoup extracts label/value on separate lines.
+# Key differences from VIB card email:
+#   - Amount uses ₫ symbol: "300,000 ₫"  (not "VND")
+#   - Timestamp label: "Ngày giao dịch"  (not "Vào lúc:")
+#   - Timestamp format: "10:27 23/12/2026"  (same HH:MM DD/MM/YYYY)
+#   - Beneficiary in "Đến tài khoản": "PSG2635311000000016 - PHAN THI KIM NGAN"
+#   - Transfer note in "Diễn giải"
+
+_VIB_TRANSFER_PATTERNS = {
+    # "Ngày giao dịch\n\n10:27 23/12/2026"  (HTML) or plain with \t
+    "timestamp": re.compile(
+        r"Ng[aà]y\s*\r?\n?\s*giao\s*\r?\n?\s*d[ịi]ch\s+(\d{2}:\d{2}\s+\d{2}/\d{2}/\d{4})"
+    ),
+    # "Số tiền\n\n300,000 ₫"  —  ₫ or VND
+    "amount": re.compile(
+        r"S[ốo]\s*\r?\n?\s*ti[ềe]n\s+([\d,\.]+)\s*[₫đd]"
+    ),
+    # "Đến tài khoản\n\nPSG2635311000000016 - PHAN THI KIM NGAN"
+    "beneficiary": re.compile(
+        r"[ĐD][ếe]n\s*\r?\n?\s*t[àa]i\s*\r?\n?\s*kho[aả]n\s+(.+)"
+    ),
+    # "Tại ngân hàng\n\nMoMo"
+    "dest_bank": re.compile(
+        r"T[aạ]i\s*\r?\n?\s*ng[aâ]n\s*\r?\n?\s*h[aà]ng\s+(.+)"
+    ),
+    # "Diễn giải\n\nNguyen Ngoc Lan Nhu transfers money..."
+    "note": re.compile(r"Di[eễ]n\s*\r?\n?\s*gi[aả]i\s+(.+)"),
+    # "Số hoá đơn\n\n6357VNIB0232JVDW"
+    "ref_no": re.compile(r"S[ốo]\s*\r?\n?\s*ho[aá]\s*\r?\n?\s*[đd][ơờ]n\s+(\S+)"),
+}
+
+
+def _parse_vib_transfer_email(body: str) -> Optional[dict[str, Any]]:
+    ts  = _VIB_TRANSFER_PATTERNS["timestamp"].search(body)
+    amt = _VIB_TRANSFER_PATTERNS["amount"].search(body)
+    if not (ts and amt):
+        return None
+    ben      = _VIB_TRANSFER_PATTERNS["beneficiary"].search(body)
+    dest_bank = _VIB_TRANSFER_PATTERNS["dest_bank"].search(body)
+    note     = _VIB_TRANSFER_PATTERNS["note"].search(body)
+    ref      = _VIB_TRANSFER_PATTERNS["ref_no"].search(body)
+    dt       = datetime.strptime(ts.group(1).strip(), "%H:%M %d/%m/%Y")
+    # Beneficiary: strip leading account number "XXXXXXX - NAME" → keep NAME
+    raw_ben = ben.group(1).strip() if ben else ""
+    merchant_raw = re.sub(r"^\S+\s*-\s*", "", raw_ben).strip() or raw_ben
+    # Append destination bank to merchant for context (e.g. "PHAN THI KIM NGAN (MoMo)")
+    if dest_bank:
+        dest = dest_bank.group(1).strip()
+        if dest and dest not in merchant_raw:
+            merchant_raw = f"{merchant_raw} ({dest})"
+    return {
+        "bank": "VIB",
+        "card_last4": None,
+        "amount": abs(_parse_number(amt.group(1))),
+        "is_refund": 0,
+        "currency": "VND",
+        "remaining_limit": None,
+        "occurred_at": dt.isoformat(),
+        "merchant_raw": merchant_raw or (note.group(1).strip() if note else ""),
+        "ref_no": ref.group(1) if ref else None,
     }
 
 
@@ -262,15 +329,21 @@ def _parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
 
 _BANK_DETECTORS: list[tuple[str, list[str], list[str], Any]] = [
     (
+        "VIB_TRANSFER",
+        ["Chuyển tiền"],                             # subject keywords (VIB eBanking transfer)
+        ["info@myvib.vib.com.vn", "Ngày giao dịch", "Số hoá đơn"],
+        _parse_vib_transfer_email,
+    ),
+    (
         "VIB",
-        ["VIB Cash Back"],                           # subject keywords
-        ["Ngân hàng Quốc Tế (VIB)"],                # body keywords
+        ["VIB Cash Back"],                           # subject keywords (VIB card spend)
+        ["Ngân hàng Quốc Tế (VIB)"],
         _parse_vib_email,
     ),
     (
         "MB_EBANKING",
         [],
-        ["MB eBanking", "mbebanking@mbbank.com.vn"], # body keywords (HTML includes sender)
+        ["MB eBanking", "mbebanking@mbbank.com.vn"],
         _parse_mbebanking_email,
     ),
     (
@@ -297,6 +370,7 @@ FAST_PATH_KEYWORDS: list[str] = [
     "Ngân hàng Quốc Tế (VIB)",
     "Ngân hàng TMCP Quân đội (MB)",
     "MB eBanking",
+    "Số hoá đơn",        # VIB eBanking transfer
     "giao dịch",
     "Giá trị:",
 ]
@@ -450,6 +524,13 @@ def _decode_mime(value: Optional[str]) -> str:
 
 
 def _extract_body(msg: email.message.Message) -> str:
+    """Extract the first text body from a message, ignoring quoted thread history.
+
+    Gmail threads embed previous emails as additional MIME parts or as a quoted
+    block at the bottom of the same part. We take only the FIRST text/plain or
+    text/html part to avoid re-matching bank patterns from earlier messages in
+    the thread.
+    """
     plain, html = "", ""
     if msg.is_multipart():
         for part in msg.walk():
@@ -461,10 +542,10 @@ def _extract_body(msg: email.message.Message) -> str:
             if not payload:
                 continue
             text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-            if ctype == "text/plain":
-                plain += text + "\n"
-            elif ctype == "text/html":
-                html += text + "\n"
+            if ctype == "text/plain" and not plain:
+                plain = text          # take first plain part only
+            elif ctype == "text/html" and not html:
+                html = text           # take first HTML part only
     else:
         payload = msg.get_payload(decode=True)
         if payload:
