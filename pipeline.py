@@ -479,78 +479,126 @@ def _extract_body(msg: email.message.Message) -> str:
     return BeautifulSoup(html, "html.parser").get_text("\n")
 
 
+def _load_imap_accounts() -> list[dict[str, str]]:
+    """Return list of {host, user, password} dicts from env.
+
+    Supports two config styles (checked in order):
+      1. IMAP_ACCOUNTS — JSON array, e.g.:
+            [{"user":"a@gmail.com","password":"xxxx xxxx xxxx xxxx"},
+             {"user":"b@gmail.com","password":"yyyy yyyy yyyy yyyy"}]
+         Optionally include "host" per entry; defaults to IMAP_HOST or imap.gmail.com.
+      2. Legacy IMAP_USER + IMAP_PASSWORD — single account.
+    """
+    import json as _json
+    default_host = os.getenv("IMAP_HOST", "imap.gmail.com")
+    raw = os.getenv("IMAP_ACCOUNTS")
+    if raw:
+        entries = _json.loads(raw)
+        return [
+            {
+                "host": e.get("host", default_host),
+                "user": e["user"],
+                "password": e["password"],
+            }
+            for e in entries
+        ]
+    # Legacy single-account fallback
+    user = os.getenv("IMAP_USER")
+    password = os.getenv("IMAP_PASSWORD")
+    if user and password:
+        return [{"host": default_host, "user": user, "password": password}]
+    return []
+
+
+def _fetch_one_account(
+    mail: imaplib.IMAP4_SSL,
+    since_str: str,
+) -> list[dict[str, str]]:
+    """Fetch bank-relevant emails from an already-logged-in IMAP connection."""
+    messages: list[dict[str, str]] = []
+    mail.select("INBOX")
+    status, data = mail.search(None, "SINCE", since_str)
+    if status != "OK":
+        return messages
+
+    uids = data[0].split()
+    for uid in uids:
+        res, hdr_data = mail.fetch(uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
+        if res != "OK":
+            continue
+        raw_hdr = hdr_data[0][1]
+        hdr_msg = email.message_from_bytes(raw_hdr)
+        subject_peek = _decode_mime(hdr_msg.get("Subject", ""))
+        sender_peek = hdr_msg.get("From", "")
+
+        combined = (subject_peek + sender_peek).upper()
+        if not any(kw in combined for kw in IMAP_HEADER_KEYWORDS):
+            continue
+
+        res, msg_data = mail.fetch(uid, "(RFC822)")
+        if res != "OK":
+            continue
+        msg = email.message_from_bytes(msg_data[0][1])
+        subject = _decode_mime(msg.get("Subject"))
+        body = _extract_body(msg)
+        if ("VIB" in subject or "VIB" in body or "MB" in subject or "MB" in body
+                or any(kw.upper() in (subject + body).upper() for kw in IMAP_HEADER_KEYWORDS)):
+            messages.append({"subject": subject, "body": body})
+    return messages
+
+
 def fetch_imap_emails(
     conn: sqlite3.Connection,
     lookback_days: int = 7,
     force_lookback: bool = False,
 ) -> list[dict[str, str]]:
-    host = os.getenv("IMAP_HOST", "imap.gmail.com")
-    user = os.getenv("IMAP_USER")
-    password = os.getenv("IMAP_PASSWORD")
-    if not (user and password):
-        raise RuntimeError("Set IMAP_USER and IMAP_PASSWORD in .env (or pass --dry-run-samples).")
+    accounts = _load_imap_accounts()
+    if not accounts:
+        raise RuntimeError(
+            "No IMAP accounts configured. Set IMAP_ACCOUNTS (JSON array) "
+            "or IMAP_USER + IMAP_PASSWORD in .env."
+        )
 
-    # --lookback-days explicitly passed (force_lookback=True) → ignore stored sync state
-    row = conn.execute("SELECT value FROM sync_state WHERE key = 'last_since_date'").fetchone()
-    if row and not force_lookback:
-        since_str = row["value"]
-    else:
-        since_str = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
+    all_messages: list[dict[str, str]] = []
 
-    messages: list[dict[str, str]] = []
-    mail = imaplib.IMAP4_SSL(host)
-    try:
-        mail.login(user, password)
-        mail.select("INBOX")
+    for account in accounts:
+        host = account["host"]
+        user = account["user"]
+        password = account["password"]
+        # Per-account sync key so each inbox has its own watermark
+        sync_key = f"last_since_date:{user}"
+        row = conn.execute(
+            "SELECT value FROM sync_state WHERE key = ?", (sync_key,)
+        ).fetchone()
+        if row and not force_lookback:
+            since_str = row["value"]
+        else:
+            since_str = (datetime.now() - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
 
-        # Fetch UIDs for the date window first (no body download yet)
-        status, data = mail.search(None, "SINCE", since_str)
-        if status != "OK":
-            return messages
-
-        uids = data[0].split()
-        for uid in uids:
-            # Cheap header fetch to skip obvious non-bank emails before pulling full body
-            res, hdr_data = mail.fetch(uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
-            if res != "OK":
-                continue
-            raw_hdr = hdr_data[0][1]
-            hdr_msg = email.message_from_bytes(raw_hdr)
-            subject_peek = _decode_mime(hdr_msg.get("Subject", ""))
-            sender_peek = hdr_msg.get("From", "")
-
-            # Skip full-body fetch if neither subject nor sender hints at a known bank
-            combined = (subject_peek + sender_peek).upper()
-            if not any(kw in combined for kw in IMAP_HEADER_KEYWORDS):
-                continue
-
-            # Full body only for emails that passed the header filter
-            res, msg_data = mail.fetch(uid, "(RFC822)")
-            if res != "OK":
-                continue
-            raw_email = msg_data[0][1]
-            msg = email.message_from_bytes(raw_email)
-            subject = _decode_mime(msg.get("Subject"))
-            body = _extract_body(msg)
-            if ("VIB" in subject or "VIB" in body or "MB" in subject or "MB" in body
-                    or any(kw.upper() in (subject + body).upper() for kw in IMAP_HEADER_KEYWORDS)):
-                messages.append({"subject": subject, "body": body})
-    finally:
+        mail = imaplib.IMAP4_SSL(host)
         try:
-            mail.logout()
-        except Exception:
-            pass
+            mail.login(user, password)
+            messages = _fetch_one_account(mail, since_str)
+            all_messages.extend(messages)
+        except Exception as exc:
+            print(f"[warn] IMAP fetch failed for {user}: {exc}")
+        finally:
+            try:
+                mail.logout()
+            except Exception:
+                pass
 
-    new_since = (datetime.now() - timedelta(days=1)).strftime("%d-%b-%Y")
-    conn.execute(
-        """
-        INSERT INTO sync_state (key, value) VALUES ('last_since_date', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """,
-        (new_since,),
-    )
+        new_since = (datetime.now() - timedelta(days=1)).strftime("%d-%b-%Y")
+        conn.execute(
+            """
+            INSERT INTO sync_state (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (sync_key, new_since),
+        )
+
     conn.commit()
-    return messages
+    return all_messages
 
 
 # ---------------------------------------------------------------------------
