@@ -37,48 +37,269 @@ CATEGORIES = [
 ]
 
 # ---------------------------------------------------------------------------
-# 1. Regex Parsers (VIB + MB)
+# 1. Bank Email Parser Registry
 # ---------------------------------------------------------------------------
+#
+# HOW TO ADD A NEW BANK
+# =====================
+# 1. Define a *_PATTERNS dict with compiled regexes for that email format.
+#    Keys you must have: "timestamp", "amount"  (required by parse_transaction_email)
+#    Optional keys:      "card_last4", "content", "beneficiary", "tx_type",
+#                        "ref_no", "remaining_limit"  — add any others freely.
+#
+# 2. Write a parse_<bank>_email(body) → Optional[dict] function that returns
+#    the standard transaction dict (see _TX_FIELDS below) or None on no-match.
+#
+# 3. Add a detector entry to _BANK_DETECTORS (order = dispatch priority):
+#       ("BANK_CODE", [subject_kw, ...], [body_kw, ...], parse_fn)
+#    Keywords are plain strings matched case-sensitively against subject/body.
+#    Use uppercase for subject/body keywords fed through .upper() in the IMAP
+#    header filter, or exact Vietnamese strings for body-level matching.
+#
+# 4. Done — the IMAP header filter, body keep-filter, fast-path classifier,
+#    and dispatch router all read from _BANK_DETECTORS automatically.
+#
+# _TX_FIELDS — the standard keys every parser must return:
+#   bank          str   e.g. "VIB", "MB", "TCB"
+#   card_last4    str|None
+#   amount        float  always positive
+#   is_refund     int    1 if credit/refund, 0 otherwise
+#   currency      str   e.g. "VND", "USD"
+#   remaining_limit  float|None
+#   occurred_at   str   ISO-8601, e.g. "2026-12-22T19:42:19"
+#   merchant_raw  str   raw POS name or beneficiary name
 
-VIB_PATTERNS = {
-    "card_last4": re.compile(r"Số thẻ:\s*[\d\*]+(\d{4})"),
+# ── VIB (Ngân hàng Quốc Tế) ─────────────────────────────────────────────────
+# Sender: notify@vib.com.vn
+# Subject contains "VIB Cash Back" / body contains "Ngân hàng Quốc Tế (VIB)"
+# Format: plain-text; fields separated by newlines.
+
+_VIB_PATTERNS = {
+    "card_last4":      re.compile(r"Số thẻ:\s*[\d\*]+(\d{4})"),
     "amount_currency": re.compile(r"Giá trị:\s*([\d,\.]+)\s*([A-Z]{3})"),
-    "timestamp": re.compile(r"Vào lúc:\s*(\d{2}:\d{2}\s+\d{2}/\d{2}/\d{4})"),
-    "merchant_raw": re.compile(r"Tại\s+(.+)"),
+    "timestamp":       re.compile(r"Vào lúc:\s*(\d{2}:\d{2}\s+\d{2}/\d{2}/\d{4})"),
+    "merchant_raw":    re.compile(r"Tại\s+(.+)"),
 }
 
-MB_PATTERNS = {
-    "card_last4": re.compile(r"Thông tin thẻ\s+[\d\.]+(\d{4})"),
+
+def _parse_vib_email(body: str) -> Optional[dict[str, Any]]:
+    amt  = _VIB_PATTERNS["amount_currency"].search(body)
+    ts   = _VIB_PATTERNS["timestamp"].search(body)
+    merch = _VIB_PATTERNS["merchant_raw"].search(body)
+    if not (amt and ts and merch):
+        return None
+    card = _VIB_PATTERNS["card_last4"].search(body)
+    dt   = datetime.strptime(ts.group(1).strip(), "%H:%M %d/%m/%Y")
+    return {
+        "bank": "VIB",
+        "card_last4": card.group(1) if card else None,
+        "amount": abs(_parse_number(amt.group(1))),
+        "is_refund": 0,
+        "currency": amt.group(2),
+        "remaining_limit": None,
+        "occurred_at": dt.isoformat(),
+        "merchant_raw": merch.group(1).strip(),
+    }
+
+
+# ── MB Card (Ngân hàng Quân đội — card SMS alerts) ───────────────────────────
+# Sender: mbbank@mbbank.com.vn
+# Body contains "Ngân hàng TMCP Quân đội (MB)"
+# Format: plain-text; tab-separated label/value pairs.
+
+_MBCARD_PATTERNS = {
+    "card_last4":      re.compile(r"Thông tin thẻ\s+[\d\.]+(\d{4})"),
     "remaining_limit": re.compile(r"Hạn mức tín dụng còn lại\s+([\d,\.]+)\s*([A-Z]{3})"),
     "amount_currency": re.compile(r"Giao dịch gần nhất\s+([+-]?[\d,\.]+)\s*([A-Z]{3})"),
-    "timestamp": re.compile(r"Ngày, giờ giao dịch\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})"),
-    "content": re.compile(r"Nội dung\s+(.+)"),
+    "timestamp":       re.compile(r"Ngày, giờ giao dịch\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})"),
+    "content":         re.compile(r"Nội dung\s+(.+)"),
 }
 
-# MBe Banking (mbebanking@mbbank.com.vn) — transfer confirmation emails
-# HTML rendering via BeautifulSoup splits label text with \r\n + spaces, e.g.:
-#   "Ngày,\r\n  giờ giao dịch\n\n\n\n22-12-2026 19:42:19"
-#   "Số\r\n  tiền giao dịch\n\n\n\n(VND) 450,000.00"
-# Patterns use re.DOTALL=False; \s+ bridges the newlines between label and value.
-MBEBANKING_PATTERNS = {
-    # Handles both "Ngày, giờ giao dịch\t22-12-2026 19:42:19" (plain) and
-    # "Ngày,\r\n  giờ giao dịch\n...\n22-12-2026 19:42:19" (HTML-extracted)
+
+def _parse_mbcard_email(body: str) -> Optional[dict[str, Any]]:
+    amt     = _MBCARD_PATTERNS["amount_currency"].search(body)
+    ts      = _MBCARD_PATTERNS["timestamp"].search(body)
+    content = _MBCARD_PATTERNS["content"].search(body)
+    if not (amt and ts and content):
+        return None
+    card    = _MBCARD_PATTERNS["card_last4"].search(body)
+    limit   = _MBCARD_PATTERNS["remaining_limit"].search(body)
+    raw_amt = _parse_number(amt.group(1))
+    dt      = datetime.strptime(ts.group(1).strip(), "%Y-%m-%d %H:%M:%S")
+    merchant_raw = re.sub(
+        r"^Giao dịch chi tiêu tại\s+", "", content.group(1).strip(), flags=re.IGNORECASE
+    )
+    return {
+        "bank": "MB",
+        "card_last4": card.group(1) if card else None,
+        "amount": abs(raw_amt),
+        "is_refund": 1 if raw_amt > 0 else 0,
+        "currency": amt.group(2),
+        "remaining_limit": _parse_number(limit.group(1)) if limit else None,
+        "occurred_at": dt.isoformat(),
+        "merchant_raw": merchant_raw,
+    }
+
+
+# ── MBe Banking (MB eBanking transfer confirmations) ─────────────────────────
+# Sender: mbebanking@mbbank.com.vn
+# Subject: "Thong bao giao dich thanh cong"
+# Format: HTML-only; BeautifulSoup splits labels with \r\n + spaces, e.g.:
+#   "Ngày,\r\n  giờ giao dịch\n\n\n22-12-2026 19:42:19"
+#   "Số\r\n  tiền giao dịch\n\n\n(VND) 450,000.00"
+
+_MBEBANKING_PATTERNS = {
+    # Handles plain "Ngày, giờ giao dịch\t22-12-2026 19:42:19"
+    # and HTML-extracted "Ngày,\r\n  giờ giao dịch\n\n\n22-12-2026 19:42:19"
     "timestamp": re.compile(
         r"Ngày,?\s*\r?\n?\s*gi[ờ\w]+ giao d[ịi]ch\s+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})"
     ),
-    # HTML: "(VND) 450,000.00"  |  plain text: "Số tiền giao dịch (VND)\t450,000.00"
+    # Plain:  "Số tiền giao dịch (VND)\t450,000.00"  → groups (1, 2)
+    # HTML:   "(VND) 450,000.00"                      → groups (3, 4)
     "amount": re.compile(
         r"(?:"
-        r"S[ốo]\s*\r?\n?\s*ti[ềe]n giao d[ịi]ch\s*\(([A-Z]{3})\)\s+([\d,\.]+)"  # plain
+        r"S[ốo]\s*\r?\n?\s*ti[ềe]n giao d[ịi]ch\s*\(([A-Z]{3})\)\s+([\d,\.]+)"
         r"|"
-        r"\(([A-Z]{3})\)\s+([\d,\.]+)"                                              # HTML
+        r"\(([A-Z]{3})\)\s+([\d,\.]+)"
         r")"
     ),
-    "tx_type": re.compile(r"Lo[aạ][i\w]\s*\r?\n?\s*giao d[ịi]ch\s+(.+)"),
-    "beneficiary": re.compile(r"Ng[ưu][ờo][i\w]\s*\r?\n?\s*th[ụu] h[ưu][ở\w]ng\s+(.+)"),
-    "content": re.compile(r"N[ội]i\s*\r?\n?\s*dung chuy[ểe]n ti[ềe]n\s+(.+)"),
-    "ref_no": re.compile(r"S[ốo]\s*\r?\n?\s*tham chi[ếe]u\s+(\S+)"),
+    "tx_type":    re.compile(r"Lo[aạ][i\w]\s*\r?\n?\s*giao d[ịi]ch\s+(.+)"),
+    "beneficiary":re.compile(r"Ng[ưu][ờo][i\w]\s*\r?\n?\s*th[ụu] h[ưu][ở\w]ng\s+(.+)"),
+    "content":    re.compile(r"N[ội]i\s*\r?\n?\s*dung chuy[ểe]n ti[ềe]n\s+(.+)"),
+    "ref_no":     re.compile(r"S[ốo]\s*\r?\n?\s*tham chi[ếe]u\s+(\S+)"),
 }
+
+
+def _parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
+    ts  = _MBEBANKING_PATTERNS["timestamp"].search(body)
+    amt = _MBEBANKING_PATTERNS["amount"].search(body)
+    if not (ts and amt):
+        return None
+    ref         = _MBEBANKING_PATTERNS["ref_no"].search(body)
+    tx_type     = _MBEBANKING_PATTERNS["tx_type"].search(body)
+    beneficiary = _MBEBANKING_PATTERNS["beneficiary"].search(body)
+    content     = _MBEBANKING_PATTERNS["content"].search(body)
+    dt          = datetime.strptime(ts.group(1).strip(), "%d-%m-%Y %H:%M:%S")
+    # Amount: use whichever alternate matched (plain vs HTML)
+    currency    = amt.group(1) or amt.group(3)
+    raw_amount  = amt.group(2) or amt.group(4)
+    # Beneficiary: strip trailing "- <account_number>"
+    raw_ben = beneficiary.group(1).strip() if beneficiary else ""
+    merchant_raw = re.sub(r"\s*-\s*\S+$", "", raw_ben).strip() or raw_ben
+    return {
+        "bank": "MB",
+        "card_last4": None,
+        "amount": abs(_parse_number(raw_amount)),
+        "is_refund": 0,
+        "currency": currency,
+        "remaining_limit": None,
+        "occurred_at": dt.isoformat(),
+        "merchant_raw": merchant_raw or (content.group(1).strip() if content else ""),
+        # Extra fields stored on the dict but not persisted to DB (not in schema)
+        "tx_type": tx_type.group(1).strip() if tx_type else None,
+        "ref_no":  ref.group(1) if ref else None,
+    }
+
+
+# ── PLACEHOLDER: Techcombank (TCB) ───────────────────────────────────────────
+# Sender: notify@techcombank.com.vn  (unconfirmed — verify against a real email)
+# Subject: "Thông báo giao dịch TCB" / body contains "Techcombank" or "TCB"
+# TODO: fill in real patterns from a sample email and implement _parse_tcb_email.
+#
+# _TCB_PATTERNS = {
+#     "timestamp":    re.compile(r"..."),
+#     "amount":       re.compile(r"..."),
+#     "card_last4":   re.compile(r"..."),
+#     "merchant_raw": re.compile(r"..."),
+# }
+#
+# def _parse_tcb_email(body: str) -> Optional[dict[str, Any]]:
+#     raise NotImplementedError
+
+
+# ── PLACEHOLDER: Vietcombank (VCB) ───────────────────────────────────────────
+# Sender: vietcombank@vietcombank.com.vn  (unconfirmed)
+# Subject: "Thông báo số dư tài khoản" / body contains "Vietcombank" or "VCB"
+# TODO: fill in real patterns from a sample email and implement _parse_vcb_email.
+#
+# _VCB_PATTERNS = {
+#     "timestamp":    re.compile(r"..."),
+#     "amount":       re.compile(r"..."),
+#     "card_last4":   re.compile(r"..."),
+#     "merchant_raw": re.compile(r"..."),
+# }
+#
+# def _parse_vcb_email(body: str) -> Optional[dict[str, Any]]:
+#     raise NotImplementedError
+
+
+# ── PLACEHOLDER: Vietinbank (CTG) ────────────────────────────────────────────
+# Sender: vietinbank@vietinbank.vn  (unconfirmed)
+# Subject / body contains "VietinBank" or "VIETINBANK"
+# TODO: fill in real patterns from a sample email and implement _parse_ctg_email.
+#
+# _CTG_PATTERNS = {
+#     "timestamp":    re.compile(r"..."),
+#     "amount":       re.compile(r"..."),
+#     "card_last4":   re.compile(r"..."),
+#     "merchant_raw": re.compile(r"..."),
+# }
+#
+# def _parse_ctg_email(body: str) -> Optional[dict[str, Any]]:
+#     raise NotImplementedError
+
+
+# ── Detector registry ─────────────────────────────────────────────────────────
+# Each entry: (bank_code, subject_keywords, body_keywords, parser_fn)
+#
+# subject_keywords  — matched against raw subject (case-sensitive)
+# body_keywords     — matched against raw body (case-sensitive)
+# IMAP header filter uses .upper() on "subject+from", so also add uppercase
+# versions of any sender-domain fragments to IMAP_HEADER_KEYWORDS below.
+#
+# Dispatch order matters: more specific detectors must come before broad ones
+# (e.g. "MB eBanking" before "Ngân hàng TMCP Quân đội (MB)").
+
+_BANK_DETECTORS: list[tuple[str, list[str], list[str], Any]] = [
+    (
+        "VIB",
+        ["VIB Cash Back"],                           # subject keywords
+        ["Ngân hàng Quốc Tế (VIB)"],                # body keywords
+        _parse_vib_email,
+    ),
+    (
+        "MB_EBANKING",
+        [],
+        ["MB eBanking", "mbebanking@mbbank.com.vn"], # body keywords (HTML includes sender)
+        _parse_mbebanking_email,
+    ),
+    (
+        "MB_CARD",
+        [],
+        ["Ngân hàng TMCP Quân đội (MB)"],
+        _parse_mbcard_email,
+    ),
+    # Uncomment and complete when adding TCB:
+    # ("TCB", ["Thông báo giao dịch TCB"], ["Techcombank", "TCB"], _parse_tcb_email),
+    # Uncomment and complete when adding VCB:
+    # ("VCB", [], ["Vietcombank", "VCB"], _parse_vcb_email),
+    # Uncomment and complete when adding CTG:
+    # ("CTG", [], ["VietinBank"], _parse_ctg_email),
+]
+
+# Keywords fed to the IMAP BODY.PEEK header filter (.upper() applied to "subject+from").
+# Add the uppercase sender-domain fragment for any new bank here.
+IMAP_HEADER_KEYWORDS: list[str] = ["VIB", "MB", "VIETINBANK", "MILITARYBANK", "MBEBANKING"]
+
+# Fast-path body keywords — emails matching any of these skip the LLM classifier.
+FAST_PATH_KEYWORDS: list[str] = [
+    "VIB Cash Back",
+    "Ngân hàng Quốc Tế (VIB)",
+    "Ngân hàng TMCP Quân đội (MB)",
+    "MB eBanking",
+    "giao dịch",
+    "Giá trị:",
+]
 
 
 def _parse_number(raw: str) -> float:
@@ -94,99 +315,11 @@ def _parse_number(raw: str) -> float:
     return float(cleaned)
 
 
-def parse_vib_email(body: str) -> Optional[dict[str, Any]]:
-    amt = VIB_PATTERNS["amount_currency"].search(body)
-    ts = VIB_PATTERNS["timestamp"].search(body)
-    merch = VIB_PATTERNS["merchant_raw"].search(body)
-    if not (amt and ts and merch):
-        return None
-
-    card = VIB_PATTERNS["card_last4"].search(body)
-    dt = datetime.strptime(ts.group(1).strip(), "%H:%M %d/%m/%Y")
-
-    return {
-        "bank": "VIB",
-        "card_last4": card.group(1) if card else None,
-        "amount": abs(_parse_number(amt.group(1))),
-        "is_refund": 0,
-        "currency": amt.group(2),
-        "remaining_limit": None,
-        "occurred_at": dt.isoformat(),
-        "merchant_raw": merch.group(1).strip(),
-    }
-
-
-def parse_mb_email(body: str) -> Optional[dict[str, Any]]:
-    amt = MB_PATTERNS["amount_currency"].search(body)
-    ts = MB_PATTERNS["timestamp"].search(body)
-    content = MB_PATTERNS["content"].search(body)
-    if not (amt and ts and content):
-        return None
-
-    card = MB_PATTERNS["card_last4"].search(body)
-    limit = MB_PATTERNS["remaining_limit"].search(body)
-    raw_amt = _parse_number(amt.group(1))
-    dt = datetime.strptime(ts.group(1).strip(), "%Y-%m-%d %H:%M:%S")
-
-    merchant_raw = re.sub(
-        r"^Giao dịch chi tiêu tại\s+", "", content.group(1).strip(), flags=re.IGNORECASE
-    )
-
-    return {
-        "bank": "MB",
-        "card_last4": card.group(1) if card else None,
-        "amount": abs(raw_amt),
-        "is_refund": 1 if raw_amt > 0 else 0,
-        "currency": amt.group(2),
-        "remaining_limit": _parse_number(limit.group(1)) if limit else None,
-        "occurred_at": dt.isoformat(),
-        "merchant_raw": merchant_raw,
-    }
-
-
-def parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
-    ts = MBEBANKING_PATTERNS["timestamp"].search(body)
-    amt = MBEBANKING_PATTERNS["amount"].search(body)
-    if not (ts and amt):
-        return None
-
-    ref = MBEBANKING_PATTERNS["ref_no"].search(body)
-    tx_type = MBEBANKING_PATTERNS["tx_type"].search(body)
-    beneficiary = MBEBANKING_PATTERNS["beneficiary"].search(body)
-    content = MBEBANKING_PATTERNS["content"].search(body)
-
-    # Date format from MBe Banking: DD-MM-YYYY HH:MM:SS
-    dt = datetime.strptime(ts.group(1).strip(), "%d-%m-%Y %H:%M:%S")
-
-    # Amount regex has two alternates: plain (groups 1,2) and HTML (groups 3,4)
-    currency = amt.group(1) or amt.group(3)
-    raw_amount = amt.group(2) or amt.group(4)
-
-    # Use beneficiary name as merchant_raw (strip account number suffix "- XXXXXXXXX")
-    raw_beneficiary = beneficiary.group(1).strip() if beneficiary else ""
-    merchant_raw = re.sub(r"\s*-\s*\S+$", "", raw_beneficiary).strip() or raw_beneficiary
-
-    return {
-        "bank": "MB",
-        "card_last4": None,
-        "amount": abs(_parse_number(raw_amount)),
-        "is_refund": 0,
-        "currency": currency,
-        "remaining_limit": None,
-        "occurred_at": dt.isoformat(),
-        "merchant_raw": merchant_raw or (content.group(1).strip() if content else ""),
-        "tx_type": tx_type.group(1).strip() if tx_type else None,
-        "ref_no": ref.group(1) if ref else None,
-    }
-
-
 def parse_transaction_email(subject: str, body: str) -> Optional[dict[str, Any]]:
-    if "VIB Cash Back" in subject or "Ngân hàng Quốc Tế (VIB)" in body:
-        return parse_vib_email(body)
-    if "MB eBanking" in body or "mbebanking@mbbank.com.vn" in body:
-        return parse_mbebanking_email(body)
-    if "Ngân hàng TMCP Quân đội (MB)" in body:
-        return parse_mb_email(body)
+    """Dispatch to the first matching bank parser."""
+    for _code, subj_kws, body_kws, parser_fn in _BANK_DETECTORS:
+        if any(kw in subject for kw in subj_kws) or any(kw in body for kw in body_kws):
+            return parser_fn(body)
     return None
 
 
@@ -386,9 +519,9 @@ def fetch_imap_emails(
             subject_peek = _decode_mime(hdr_msg.get("Subject", ""))
             sender_peek = hdr_msg.get("From", "")
 
-            # Skip full-body fetch if neither subject nor sender hints at VIB/MB
+            # Skip full-body fetch if neither subject nor sender hints at a known bank
             combined = (subject_peek + sender_peek).upper()
-            if not any(kw in combined for kw in ["VIB", "MB", "VIETINBANK", "MILITARYBANK", "MBEBANKING"]):
+            if not any(kw in combined for kw in IMAP_HEADER_KEYWORDS):
                 continue
 
             # Full body only for emails that passed the header filter
@@ -400,7 +533,7 @@ def fetch_imap_emails(
             subject = _decode_mime(msg.get("Subject"))
             body = _extract_body(msg)
             if ("VIB" in subject or "VIB" in body or "MB" in subject or "MB" in body
-                    or "mbebanking" in body.lower()):
+                    or any(kw.upper() in (subject + body).upper() for kw in IMAP_HEADER_KEYWORDS)):
                 messages.append({"subject": subject, "body": body})
     finally:
         try:
@@ -449,10 +582,7 @@ def node_classify_transactional(state: PipelineState) -> dict[str, Any]:
         subject = item.get("subject", "")
         body = item.get("body", "")
         # Heuristic: known bank transaction keywords → classify without LLM
-        if any(kw in subject or kw in body for kw in [
-            "VIB Cash Back", "Ngân hàng Quốc Tế (VIB)",
-            "Ngân hàng TMCP Quân đội (MB)", "MB eBanking", "giao dịch", "Giá trị:"
-        ]):
+        if any(kw in subject or kw in body for kw in FAST_PATH_KEYWORDS):
             transactional.append(item)
         else:
             uncertain.append(item)
