@@ -55,6 +55,22 @@ MB_PATTERNS = {
     "content": re.compile(r"Nội dung\s+(.+)"),
 }
 
+# MBe Banking (mbebanking@mbbank.com.vn) — transfer confirmation emails
+MBEBANKING_PATTERNS = {
+    # "Ngày, giờ giao dịch  22-12-2026 19:42:19"
+    "timestamp": re.compile(r"Ngày, giờ giao dịch\s+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})"),
+    # "Số tiền giao dịch (VND)  450,000.00"  — currency is always VND, captured from label
+    "amount": re.compile(r"Số tiền giao dịch\s*\(([A-Z]{3})\)\s+([\d,\.]+)"),
+    # "Loại giao dịch  Chuyển tiền nhanh ngoài MB"
+    "tx_type": re.compile(r"Loại giao dịch\s+(.+)"),
+    # "Người thụ hưởng  DANG THI THUY VI - 101553XX2193"
+    "beneficiary": re.compile(r"Người thụ hưởng\s+(.+)"),
+    # "Nội dung chuyển tiền  NGUYEN NGOC LAN NHU chuyen tien"
+    "content": re.compile(r"Nội dung chuyển tiền\s+(.+)"),
+    # "Số tham chiếu  26122219423507314"
+    "ref_no": re.compile(r"Số tham chiếu\s+(\S+)"),
+}
+
 
 def _parse_number(raw: str) -> float:
     cleaned = raw.strip().replace(" ", "")
@@ -119,9 +135,43 @@ def parse_mb_email(body: str) -> Optional[dict[str, Any]]:
     }
 
 
+def parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
+    ts = MBEBANKING_PATTERNS["timestamp"].search(body)
+    amt = MBEBANKING_PATTERNS["amount"].search(body)
+    if not (ts and amt):
+        return None
+
+    ref = MBEBANKING_PATTERNS["ref_no"].search(body)
+    tx_type = MBEBANKING_PATTERNS["tx_type"].search(body)
+    beneficiary = MBEBANKING_PATTERNS["beneficiary"].search(body)
+    content = MBEBANKING_PATTERNS["content"].search(body)
+
+    # Date format from MBe Banking: DD-MM-YYYY HH:MM:SS
+    dt = datetime.strptime(ts.group(1).strip(), "%d-%m-%Y %H:%M:%S")
+
+    # Use beneficiary name as merchant_raw (strip account number suffix "- XXXXXXXXX")
+    raw_beneficiary = beneficiary.group(1).strip() if beneficiary else ""
+    merchant_raw = re.sub(r"\s*-\s*\S+$", "", raw_beneficiary).strip() or raw_beneficiary
+
+    return {
+        "bank": "MB",
+        "card_last4": None,
+        "amount": abs(_parse_number(amt.group(2))),
+        "is_refund": 0,
+        "currency": amt.group(1),
+        "remaining_limit": None,
+        "occurred_at": dt.isoformat(),
+        "merchant_raw": merchant_raw or (content.group(1).strip() if content else ""),
+        "tx_type": tx_type.group(1).strip() if tx_type else None,
+        "ref_no": ref.group(1) if ref else None,
+    }
+
+
 def parse_transaction_email(subject: str, body: str) -> Optional[dict[str, Any]]:
     if "VIB Cash Back" in subject or "Ngân hàng Quốc Tế (VIB)" in body:
         return parse_vib_email(body)
+    if "MB eBanking" in body or "mbebanking@mbbank.com.vn" in body:
+        return parse_mbebanking_email(body)
     if "Ngân hàng TMCP Quân đội (MB)" in body:
         return parse_mb_email(body)
     return None
@@ -325,7 +375,7 @@ def fetch_imap_emails(
 
             # Skip full-body fetch if neither subject nor sender hints at VIB/MB
             combined = (subject_peek + sender_peek).upper()
-            if not any(kw in combined for kw in ["VIB", "MB", "VIETINBANK", "MILITARYBANK"]):
+            if not any(kw in combined for kw in ["VIB", "MB", "VIETINBANK", "MILITARYBANK", "MBEBANKING"]):
                 continue
 
             # Full body only for emails that passed the header filter
@@ -336,7 +386,8 @@ def fetch_imap_emails(
             msg = email.message_from_bytes(raw_email)
             subject = _decode_mime(msg.get("Subject"))
             body = _extract_body(msg)
-            if "VIB" in subject or "VIB" in body or "MB" in subject or "MB" in body:
+            if ("VIB" in subject or "VIB" in body or "MB" in subject or "MB" in body
+                    or "mbebanking" in body.lower()):
                 messages.append({"subject": subject, "body": body})
     finally:
         try:
@@ -387,7 +438,7 @@ def node_classify_transactional(state: PipelineState) -> dict[str, Any]:
         # Heuristic: known bank transaction keywords → classify without LLM
         if any(kw in subject or kw in body for kw in [
             "VIB Cash Back", "Ngân hàng Quốc Tế (VIB)",
-            "Ngân hàng TMCP Quân đội (MB)", "giao dịch", "Giá trị:"
+            "Ngân hàng TMCP Quân đội (MB)", "MB eBanking", "giao dịch", "Giá trị:"
         ]):
             transactional.append(item)
         else:
@@ -624,6 +675,20 @@ SAMPLE_EMAILS = [
             "Giao dịch gần nhất\t-2,572,000 VND\n"
             "Ngày, giờ giao dịch\t2026-12-19 10:50:16\n"
             "Nội dung\tGiao dịch chi tiêu tại HO KINH DOANH TAI-PO"
+        ),
+    },
+    {
+        "subject": "Thông báo giao dịch thành công",
+        "body": (
+            "Cảm ơn Quý khách đã sử dụng dịch vụ MB eBanking.\n"
+            "MB xin thông báo giao dịch của Quý khách đã được thực hiện như sau:\n"
+            "Ngày, giờ giao dịch\t22-12-2026 19:42:19\n"
+            "Loại giao dịch\tChuyển tiền nhanh ngoài MB\n"
+            "Số tham chiếu\t26122219423507314\n"
+            "Tài khoản trích nợ\tNGUYEN NGOC LAN NHU - 0906771798 (VND)\n"
+            "Người thụ hưởng\tDANG THI THUY VI - 101553XX2193\n"
+            "Số tiền giao dịch (VND)\t450,000.00\n"
+            "Nội dung chuyển tiền\tNGUYEN NGOC LAN NHU chuyen tien"
         ),
     },
 ]
