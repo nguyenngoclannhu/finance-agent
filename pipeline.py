@@ -56,19 +56,28 @@ MB_PATTERNS = {
 }
 
 # MBe Banking (mbebanking@mbbank.com.vn) — transfer confirmation emails
+# HTML rendering via BeautifulSoup splits label text with \r\n + spaces, e.g.:
+#   "Ngày,\r\n  giờ giao dịch\n\n\n\n22-12-2026 19:42:19"
+#   "Số\r\n  tiền giao dịch\n\n\n\n(VND) 450,000.00"
+# Patterns use re.DOTALL=False; \s+ bridges the newlines between label and value.
 MBEBANKING_PATTERNS = {
-    # "Ngày, giờ giao dịch  22-12-2026 19:42:19"
-    "timestamp": re.compile(r"Ngày, giờ giao dịch\s+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})"),
-    # "Số tiền giao dịch (VND)  450,000.00"  — currency is always VND, captured from label
-    "amount": re.compile(r"Số tiền giao dịch\s*\(([A-Z]{3})\)\s+([\d,\.]+)"),
-    # "Loại giao dịch  Chuyển tiền nhanh ngoài MB"
-    "tx_type": re.compile(r"Loại giao dịch\s+(.+)"),
-    # "Người thụ hưởng  DANG THI THUY VI - 101553XX2193"
-    "beneficiary": re.compile(r"Người thụ hưởng\s+(.+)"),
-    # "Nội dung chuyển tiền  NGUYEN NGOC LAN NHU chuyen tien"
-    "content": re.compile(r"Nội dung chuyển tiền\s+(.+)"),
-    # "Số tham chiếu  26122219423507314"
-    "ref_no": re.compile(r"Số tham chiếu\s+(\S+)"),
+    # Handles both "Ngày, giờ giao dịch\t22-12-2026 19:42:19" (plain) and
+    # "Ngày,\r\n  giờ giao dịch\n...\n22-12-2026 19:42:19" (HTML-extracted)
+    "timestamp": re.compile(
+        r"Ngày,?\s*\r?\n?\s*gi[ờ\w]+ giao d[ịi]ch\s+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})"
+    ),
+    # HTML: "(VND) 450,000.00"  |  plain text: "Số tiền giao dịch (VND)\t450,000.00"
+    "amount": re.compile(
+        r"(?:"
+        r"S[ốo]\s*\r?\n?\s*ti[ềe]n giao d[ịi]ch\s*\(([A-Z]{3})\)\s+([\d,\.]+)"  # plain
+        r"|"
+        r"\(([A-Z]{3})\)\s+([\d,\.]+)"                                              # HTML
+        r")"
+    ),
+    "tx_type": re.compile(r"Lo[aạ][i\w]\s*\r?\n?\s*giao d[ịi]ch\s+(.+)"),
+    "beneficiary": re.compile(r"Ng[ưu][ờo][i\w]\s*\r?\n?\s*th[ụu] h[ưu][ở\w]ng\s+(.+)"),
+    "content": re.compile(r"N[ội]i\s*\r?\n?\s*dung chuy[ểe]n ti[ềe]n\s+(.+)"),
+    "ref_no": re.compile(r"S[ốo]\s*\r?\n?\s*tham chi[ếe]u\s+(\S+)"),
 }
 
 
@@ -149,6 +158,10 @@ def parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
     # Date format from MBe Banking: DD-MM-YYYY HH:MM:SS
     dt = datetime.strptime(ts.group(1).strip(), "%d-%m-%Y %H:%M:%S")
 
+    # Amount regex has two alternates: plain (groups 1,2) and HTML (groups 3,4)
+    currency = amt.group(1) or amt.group(3)
+    raw_amount = amt.group(2) or amt.group(4)
+
     # Use beneficiary name as merchant_raw (strip account number suffix "- XXXXXXXXX")
     raw_beneficiary = beneficiary.group(1).strip() if beneficiary else ""
     merchant_raw = re.sub(r"\s*-\s*\S+$", "", raw_beneficiary).strip() or raw_beneficiary
@@ -156,9 +169,9 @@ def parse_mbebanking_email(body: str) -> Optional[dict[str, Any]]:
     return {
         "bank": "MB",
         "card_last4": None,
-        "amount": abs(_parse_number(amt.group(2))),
+        "amount": abs(_parse_number(raw_amount)),
         "is_refund": 0,
-        "currency": amt.group(1),
+        "currency": currency,
         "remaining_limit": None,
         "occurred_at": dt.isoformat(),
         "merchant_raw": merchant_raw or (content.group(1).strip() if content else ""),
